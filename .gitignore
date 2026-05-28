@@ -1,29 +1,9 @@
 # Private broker exports / tax input data.
 datasources/
 
-# Generated reports and scratch HTML outputs.
+# Generated report output.
 report.html
-old.html
-*.tmp.html
 
-# Python caches and test artifacts.
+# Python caches and test artifacts present in this repo.
 __pycache__/
-*.py[cod]
 .pytest_cache/
-.coverage
-htmlcov/
-
-# Local virtual environments and environment files.
-.venv/
-venv/
-env/
-.env
-.env.*
-
-# OS/editor metadata.
-.DS_Store
-Thumbs.db
-.idea/
-.vscode/
-*.swp
-*~
