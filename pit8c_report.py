@@ -784,7 +784,7 @@ def apply_3sts_split(lots: dict[str, deque[OpenLot]], warnings: list[str]) -> No
 
 
 def fallback_key(fallback: BasisFallback) -> tuple[str, date]:
-    return (fallback.symbol, fallback.close_date)
+    return (canonical_symbol(fallback.symbol), fallback.close_date)
 
 
 def calculate_fifo(
@@ -966,8 +966,6 @@ def load_report_data(root: Path) -> ReportData:
 
     rate_uses: list[RateUse] = []
     for event in cash_events:
-        if event.event_date.year not in rates.years:
-            continue
         try:
             event.base_pln, event.rate_use = rates.convert(event.amount, event.currency, event.event_date)
             if event.rate_use:
