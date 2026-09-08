@@ -1,3 +1,4 @@
+import shutil
 import tempfile
 import unittest
 from datetime import date
@@ -15,6 +16,8 @@ from pit8c_report import (
     build_pitzg_totals,
     calculate_fifo,
     load_country_allocations,
+    load_report_data,
+    parse_ibkr_activity_files,
     parse_tastytrade_email_confirmation_lots,
 )
 
@@ -77,6 +80,23 @@ class Pit8cReportTests(unittest.TestCase):
         self.assertEqual(open_lots, [])
         self.assertFalse(any("Sprzedaż bez dopasowanego kosztu" in warning for warning in warnings))
 
+    def test_transferred_basis_fallback_matches_mangled_ibkr_symbol(self) -> None:
+        rates = ExchangeRates.load(Path("exchange-rate"))
+        warnings: list[str] = []
+        trades = [
+            Trade("IBKR", "fixture", "s1", date(2025, 2, 3), "3STS", Decimal("-100"), "USD", Decimal("48"), Decimal("4800")),
+        ]
+        fallbacks = [
+            BasisFallback("IBKR", "realized-summary", date(2025, 2, 3), "202505302035553STS 12345", Decimal("100"), "USD", Decimal("5200")),
+        ]
+
+        realized, open_lots, _ = calculate_fifo(trades, rates, warnings, fallbacks)
+
+        self.assertEqual(len(realized), 1)
+        self.assertEqual(realized[0].cost_original, Decimal("5200"))
+        self.assertEqual(open_lots, [])
+        self.assertFalse(any("Sprzedaż bez dopasowanego kosztu" in warning for warning in warnings))
+
     def test_tastytrade_email_confirmation_parser_keeps_remaining_fifo_lots(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / "Sample_Email_Transaction_Confirmation.csv"
@@ -133,9 +153,46 @@ class Pit8cReportTests(unittest.TestCase):
         self.assertEqual([item.basis_original for item in enriched], [Decimal("50"), Decimal("40")])
         self.assertTrue(all(item.cost_date_source == "sample.csv" for item in enriched))
 
+    def test_pitzg_builder_returns_nothing_when_no_allocation_file_present(self) -> None:
+        warnings: list[str] = []
+        with tempfile.TemporaryDirectory() as directory:
+            allocations = load_country_allocations(Path(directory), warnings)
+
+        self.assertEqual(allocations, {})
+        totals = build_pitzg_totals(
+            [
+                RealizedLot(
+                    broker="IBKR",
+                    source="fixture",
+                    year=2025,
+                    symbol="ABC",
+                    quantity=Decimal("1"),
+                    open_date=date(2025, 1, 2),
+                    close_date=date(2025, 1, 3),
+                    cost_pln=Decimal("90"),
+                    proceeds_pln=Decimal("100"),
+                    gain_pln=Decimal("10"),
+                    cost_original=Decimal("90"),
+                    proceeds_original=Decimal("100"),
+                    cost_currency="USD",
+                    proceeds_currency="USD",
+                )
+            ],
+            [],
+            allocations,
+            warnings,
+        )
+
+        self.assertEqual(totals, [])
+        self.assertTrue(any("Brak datasources/country_allocation.csv" in warning for warning in warnings))
+
     def test_pitzg_builder_warns_and_excludes_missing_country_allocation(self) -> None:
         warnings: list[str] = []
-        allocations = load_country_allocations(Path("."), warnings)
+        allocations = {
+            ("IBKR", "OTHER", "capital_gain"): CountryAllocation(
+                "capital_gain", "IBKR", "OTHER", "capital_gain", "NASDAQ", "US", "United States", "high", False
+            )
+        }
         realized = [
             RealizedLot(
                 broker="IBKR",
@@ -176,6 +233,61 @@ class Pit8cReportTests(unittest.TestCase):
         totals = build_pitzg_totals([], events, allocations, warnings)
 
         self.assertEqual(totals[0].foreign_tax_paid_pln, Decimal("32"))
+
+    def test_cash_event_in_year_without_rate_file_still_converts_via_previous_rate(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            shutil.copytree(Path("exchange-rate"), root / "exchange-rate")
+            ibkr_dir = root / "datasources" / "ibkr"
+            ibkr_dir.mkdir(parents=True)
+            (root / "datasources" / "tastytrade").mkdir(parents=True)
+            (ibkr_dir / "U1234_2026_2026.csv").write_text(
+                "\n".join(
+                    [
+                        "Dividends,Header,Currency,Date,Description,Amount",
+                        "Dividends,Data,USD,2026-01-15,ABC(US0000000000) Cash Dividend,12.34",
+                    ]
+                ),
+                encoding="utf-8",
+            )
+
+            data = load_report_data(root)
+
+        self.assertFalse(any("Skipped cash event" in warning for warning in data.warnings))
+        dividends = [event for event in data.cash_events if event.kind == "dividend"]
+        self.assertEqual(len(dividends), 1)
+        self.assertIsNotNone(dividends[0].rate_use)
+        self.assertEqual(dividends[0].rate_use.rate_date.year, 2025)
+        self.assertNotEqual(dividends[0].base_pln, Decimal("0"))
+
+    def test_withholding_tax_correction_reposted_in_later_file_is_not_dropped(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            ibkr_dir = Path(directory)
+            (ibkr_dir / "U1_2024_2024.csv").write_text(
+                "\n".join(
+                    [
+                        "Withholding Tax,Header,Currency,Date,Description,Amount,Code",
+                        "Withholding Tax,Data,USD,2024-03-01,ABC(US0000000000) - US Tax,-40,",
+                    ]
+                ),
+                encoding="utf-8",
+            )
+            (ibkr_dir / "U1_2025_2025.csv").write_text(
+                "\n".join(
+                    [
+                        "Withholding Tax,Header,Currency,Date,Description,Amount,Code",
+                        "Withholding Tax,Data,USD,2024-03-01,ABC(US0000000000) - US Tax,8,",
+                    ]
+                ),
+                encoding="utf-8",
+            )
+
+            _, cash_events, _, _, _ = parse_ibkr_activity_files(ibkr_dir)
+
+        withholding_events = [event for event in cash_events if event.kind == "withholding"]
+        self.assertEqual(len(withholding_events), 2)
+        self.assertTrue(all(event.event_date == date(2024, 3, 1) for event in withholding_events))
+        self.assertEqual(sum(event.amount for event in withholding_events), Decimal("-32"))
 
 
 if __name__ == "__main__":
