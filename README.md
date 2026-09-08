@@ -9,6 +9,13 @@ This project is a calculation aid, not legal or tax advice. Review the generated
 warnings, source rows, exchange rates, and PIT/ZG country allocations before
 using the numbers in a tax return.
 
+The rates and rules it applies come from:
+
+- PIT-38 capital-gains 19% rate: https://www.podatki.gov.pl/pit/abc-pit/zeznania/
+- NBP rate-before-transaction-date rule: https://www.podatki.gov.pl/pit/twoj-e-pit/pit-38-za-2022/
+- Foreign tax credit capped at the 19% Polish tax due: https://www.podatki.gov.pl/pit/twoj-e-pit/pit-38-za-2024/
+- PIT/ZG foreign-income/country attachment: https://www.gov.pl/web/finanse/pitzg
+
 ## What It Does
 
 - Reads IBKR annual Activity Statement CSV files.
@@ -119,11 +126,14 @@ Each visible tax year includes:
 - Data-quality warnings.
 - Tables for realized transactions, raw transactions, dividends, interest,
   foreign withholding, PIT/ZG country totals, exchange rates, ignored operations,
-  and open positions.
+  and open positions (start- and end-of-year).
 
 Years before `FIRST_VISIBLE_YEAR` in `pit8c_report.py` are still computed so
 prior-year positions can feed later years, but they are not rendered as visible
-sections.
+sections. If only one year is visible, the year-switcher nav is hidden. All
+monetary columns are right-aligned and every table is sortable by clicking its
+header. The layout is full-width; the `@media print` styling produces a
+tax-office-ready PDF via the browser's Print → Save as PDF.
 
 ## Tests
 
@@ -157,7 +167,6 @@ column preference.
 ```text
 pit8c_report.py        Report parser, calculator, and HTML renderer
 test_pit8c_report.py   Unit tests
-PLAN.md                Original implementation plan and design notes
 exchange-rate/         NBP exchange-rate CSV files
 datasources/           Private broker exports and allocation files (ignored)
 report.html            Generated report output (ignored)

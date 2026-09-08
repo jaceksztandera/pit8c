@@ -14,6 +14,10 @@ The entire implementation is one file: `pit8c_report.py` (~1600 lines). Tests
 are in `test_pit8c_report.py`. There is no build step, package manager, or
 third-party dependency — Python 3.10+ standard library only.
 
+This repo intentionally keeps exactly two markdown files, this one and
+`README.md` — don't add a `PLAN.md`/design-notes/etc. file; fold new
+rationale into these two instead (rules/architecture → here, usage/output → README).
+
 ## Commands
 
 ```bash
@@ -28,11 +32,19 @@ python3 -m unittest
 
 # Run a single test
 python3 -m unittest test_pit8c_report.Pit8cReportTests.test_fifo_matches_cross_year_purchase_to_next_year_sale
+
+# Verify a new test catches its target bug: check out the pre-fix file, copy
+# the test + exchange-rate/ fixtures alongside it, and confirm it fails there
+git show HEAD^:pit8c_report.py > /tmp/scratch/pit8c_report.py
 ```
 
 Tests load real fixture data from `./exchange-rate` (checked into git) but do
 not depend on `./datasources` (private, gitignored) — synthetic `Trade`/`CashEvent`
 fixtures are constructed inline instead.
+Never pass a real path (e.g. `Path(".")`) into `load_country_allocations` or
+similar loaders from a test — it silently reads your private
+`datasources/country_allocation.csv` and the result depends on what's in it.
+Build a synthetic allocations dict, or point at a `tempfile.TemporaryDirectory()`.
 
 ## Architecture
 
@@ -78,9 +90,13 @@ Reading it top-to-bottom follows the pipeline order.
 5. **Withholding tax reconciliation** — the Withholding Tax section is parsed
    from *every* annual file without a statement-year filter, by design: IBKR
    sometimes reverses and reposts a prior-year withholding entry in a later
-   annual file (rate correction / return-of-capital reclassification). Netting
-   by event date across files, rather than filtering by file year, is what makes
-   the corrected amount land in the right tax year.
+   annual file (rate correction / return-of-capital reclassification). The
+   pattern is a positive reversal entry (same date/description as the
+   original, opposite sign) followed by a new negative entry posting the
+   corrected net amount, both dated with the *original* event date but
+   appearing in the next year's annual file. Netting by event date across
+   files, rather than filtering by file year, is what makes the corrected
+   amount land in the right tax year.
 
 6. **PIT/ZG country allocation** (`load_country_allocations`, `build_pitzg_totals`) —
    country is never inferred from ticker symbol. Allocation is an explicit lookup
@@ -117,6 +133,26 @@ Reading it top-to-bottom follows the pipeline order.
 - Any code path that drops a trade or cash event for missing/unmatched data
   must append a `warnings` entry — a bare `continue`/`except: pass` before
   conversion makes the item vanish from every total with no audit trail.
+- `build_pitzg_totals` returns `[]` immediately when `allocations` is entirely
+  empty (no allocation file loaded at all) — a different branch than "no
+  allocation for this one symbol". Testing the per-symbol warning needs a
+  non-empty allocations dict with at least one unrelated entry.
+- Dividend/interest Polish tax due is `max(0, 19% of gross PLN income −
+  foreign withholding tax converted to PLN)` (`TAX_RATE` in `pit8c_report.py`)
+  — this `max(0, …)` is what caps the foreign tax credit at the Polish rate;
+  don't add a separate credit-cap calculation.
+
+## Tax-rule references
+
+Consult these before changing tax-calculation behavior — they're the source of
+the rates/dates encoded in `pit8c_report.py`:
+
+- PIT-38 capital-gains 19% rate: https://www.podatki.gov.pl/pit/abc-pit/zeznania/
+- NBP rate-before-transaction-date rule: https://www.podatki.gov.pl/pit/twoj-e-pit/pit-38-za-2022/
+- Foreign tax credit capped at the 19% Polish tax due: https://www.podatki.gov.pl/pit/twoj-e-pit/pit-38-za-2024/
+- PIT/ZG foreign-income/country attachment: https://www.gov.pl/web/finanse/pitzg
+- GraniteShares `3STS`→`3STE` 150:1 reverse split (ISIN `XS3075487556`,
+  effective 2025-06-02): https://www.lse.co.uk/rns/3STE/granite-3x-short-tsla-reverse-split-02june25-w4ug3svfbjumlft.html
 
 ## Data layout
 
@@ -130,6 +166,3 @@ Reading it top-to-bottom follows the pipeline order.
   Its `@media print` block already produces a tax-office-ready PDF via browser
   Print → Save as PDF (expands all tabs/years, drops nav) — don't add a PDF
   library for this; it's intentionally out of scope for the dependency-free design.
-- `PLAN.md` — original design doc with the full rule rationale (PIT-38 rate,
-  NBP rate-date rule, PIT/ZG mechanics, withholding correction pattern). Consult
-  it before changing tax-calculation behavior.
