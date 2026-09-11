@@ -67,6 +67,7 @@ class ExchangeRates:
     def __init__(self) -> None:
         self._rates: dict[str, dict[date, Decimal]] = defaultdict(dict)
         self._dates: list[date] = []
+        self._sorted_dates: dict[str, list[date]] = {}
 
     @classmethod
     def load(cls, directory: Path) -> "ExchangeRates":
@@ -95,6 +96,7 @@ class ExchangeRates:
         for currency_rates in rates._rates.values():
             all_dates.update(currency_rates)
         rates._dates = sorted(all_dates)
+        rates._sorted_dates = {currency: sorted(currency_rates) for currency, currency_rates in rates._rates.items()}
         return rates
 
     @property
@@ -107,7 +109,7 @@ class ExchangeRates:
             return amount, RateUse(at, at, PLN, Decimal("1"))
         if currency not in self._rates:
             raise KeyError(f"Missing exchange-rate column for {currency}")
-        dates = sorted(self._rates[currency])
+        dates = self._sorted_dates[currency]
         index = bisect.bisect_left(dates, at) - 1
         if index < 0:
             raise KeyError(f"No {currency} exchange rate before {at.isoformat()}")
@@ -127,7 +129,6 @@ class Trade:
     currency: str
     price: Decimal
     net_amount: Decimal
-    description: str = ""
     source_order: int = 0
     net_amount_pln: Decimal = Decimal("0")
 
@@ -164,9 +165,6 @@ class RealizedLot:
     proceeds_pln: Decimal
     gain_pln: Decimal
     cost_original: Decimal
-    proceeds_original: Decimal
-    cost_currency: str
-    proceeds_currency: str
     note: str = ""
 
 
@@ -197,14 +195,12 @@ class BasisFallback:
 
 @dataclass(frozen=True)
 class CountryAllocation:
-    scope: str
     broker: str
     symbol: str
     income_type: str
     listing_exchange: str
     country: str
     country_name: str
-    confidence: str
     review_required: bool
 
 
@@ -261,11 +257,6 @@ def matching_transfer_date(transfers: dict[str, list[tuple[date, Decimal]]], sym
     return max(candidates) if candidates else None
 
 
-def parse_email_confirmation_datetime(value: str) -> date:
-    text = value.strip().strip('"')
-    return datetime.strptime(text[:10], "%Y-%m-%d").date()
-
-
 def parse_tastytrade_email_confirmation_lots(directory: Path) -> dict[str, list[OpenLot]]:
     lots: dict[str, deque[OpenLot]] = defaultdict(deque)
     for path in sorted(directory.glob("*Email_Transaction_Confirmation.csv")):
@@ -276,7 +267,7 @@ def parse_tastytrade_email_confirmation_lots(directory: Path) -> dict[str, list[
                 quantity = d(row["quantity"])
                 gross_amount = d(row["gross_amount"])
                 currency = row["currency"].upper()
-                fill_date = parse_email_confirmation_datetime(row["filled_at"])
+                fill_date = parse_date(row["filled_at"])
                 source = row.get("source_file") or path.name
                 if row["side"].upper() == "BUY":
                     lots[symbol].append(
@@ -419,7 +410,6 @@ def parse_ibkr_activity_files(directory: Path) -> tuple[list[Trade], list[CashEv
                         currency=currency,
                         price=d(row[8]),
                         net_amount=net_amount,
-                        description=symbol,
                         source_order=source_order,
                     )
                 )
@@ -468,7 +458,7 @@ def parse_ibkr_activity_files(directory: Path) -> tuple[list[Trade], list[CashEv
                     continue
                 event_date = parse_date(row[3])
                 description = row[4]
-                symbol = "" if withholding_bucket(CashEvent("", "", "", event_date, "withholding", "", row[2].upper(), d(row[5]), description)) == "interest" else description.split("(", 1)[0]
+                symbol = "" if withholding_bucket_for_text(description) == "interest" else description.split("(", 1)[0]
                 cash_events.append(
                     CashEvent(
                         broker="IBKR",
@@ -549,9 +539,6 @@ def parse_tastytrade(directory: Path, rates: ExchangeRates, warnings: list[str])
                         proceeds_pln=proceeds_pln,
                         gain_pln=proceeds_pln - cost_pln,
                         cost_original=cost_original,
-                        proceeds_original=proceeds_original,
-                        cost_currency="USD",
-                        proceeds_currency="USD",
                         note=row.get("DISPOSAL_METHOD", ""),
                     )
                 )
@@ -591,7 +578,6 @@ def convert_year_end_open_lots(
 def dedupe_trades(trades: Iterable[Trade]) -> list[Trade]:
     result: list[Trade] = []
     seen_ids: set[tuple[str, str, str]] = set()
-    seen_fallback: set[tuple[str, date, str, Decimal, Decimal, Decimal, str]] = set()
     seen_execution: set[tuple[str, date, str, Decimal, Decimal, str]] = set()
     for trade in sorted(trades, key=lambda item: (item.trade_date, item.source_order, item.broker, item.symbol, item.quantity, item.net_amount)):
         if trade.source_id:
@@ -603,19 +589,19 @@ def dedupe_trades(trades: Iterable[Trade]) -> list[Trade]:
         if execution in seen_execution:
             continue
         seen_execution.add(execution)
-        fallback = (trade.broker, trade.trade_date, trade.symbol, trade.quantity, trade.price, trade.net_amount, trade.currency)
-        if fallback in seen_fallback:
-            continue
-        seen_fallback.add(fallback)
         result.append(trade)
     return result
 
 
-def withholding_bucket(event: CashEvent) -> str:
-    text = event.description.upper()
+def withholding_bucket_for_text(description: str) -> str:
+    text = description.upper()
     if "CREDIT INT" in text or "INTEREST" in text:
         return "interest"
     return "dividend"
+
+
+def withholding_bucket(event: CashEvent) -> str:
+    return withholding_bucket_for_text(event.description)
 
 
 def interest_allocation_type(event: CashEvent) -> str:
@@ -659,14 +645,12 @@ def load_country_allocations(root: Path, warnings: list[str]) -> dict[tuple[str,
             if not broker or not income_type or not country:
                 continue
             allocation = CountryAllocation(
-                scope=(row.get("scope") or "").strip(),
                 broker=broker,
                 symbol=symbol,
                 income_type=income_type,
                 listing_exchange=(row.get("listing_exchange") or "").strip(),
                 country=country,
                 country_name=(row.get("recommended_country_name") or country).strip(),
-                confidence=(row.get("confidence") or "").strip(),
                 review_required=(row.get("review_required") or "").strip().lower() in {"yes", "true", "1"},
             )
             allocations[(broker, symbol, income_type)] = allocation
@@ -814,6 +798,7 @@ def calculate_fifo(
         except KeyError as exc:
             warnings.append(f"Skipped trade {trade.source} {trade.trade_date} {trade.symbol}: {exc}")
             continue
+        trade.net_amount_pln = amount_pln if trade.net_amount >= 0 else -amount_pln
 
         if trade.quantity > 0:
             lots[symbol].append(
@@ -832,7 +817,6 @@ def calculate_fifo(
 
         remaining = abs(trade.quantity)
         proceeds_total_pln = amount_pln
-        proceeds_total_original = abs(trade.net_amount)
         while remaining > 0:
             if not lots[symbol]:
                 fallback_queue = fallback_lots.get((symbol, trade.trade_date), deque())
@@ -851,7 +835,6 @@ def calculate_fifo(
                         warnings.append(f"Nie można użyć przeniesionego kosztu dla {symbol} z dnia {trade.trade_date}: {exc}")
                         fallback_cost_pln = Decimal("0")
                     proceeds_pln = proceeds_total_pln * sell_ratio
-                    proceeds_original = proceeds_total_original * sell_ratio
                     note = "koszt przeniesiony z podsumowania IBKR"
                     if fallback.cost_date_source and fallback.cost_date_source != "data transferu ACATS":
                         note = f"{note}; data nabycia z {fallback.cost_date_source}"
@@ -868,9 +851,6 @@ def calculate_fifo(
                             proceeds_pln=proceeds_pln,
                             gain_pln=proceeds_pln - fallback_cost_pln,
                             cost_original=fallback_basis_original,
-                            proceeds_original=proceeds_original,
-                            cost_currency=fallback.currency,
-                            proceeds_currency=trade.currency,
                             note=note,
                         )
                     )
@@ -900,9 +880,6 @@ def calculate_fifo(
                         proceeds_pln=proceeds_total_pln * (remaining / abs(trade.quantity)),
                         gain_pln=proceeds_total_pln * (remaining / abs(trade.quantity)),
                         cost_original=Decimal("0"),
-                        proceeds_original=proceeds_total_original * (remaining / abs(trade.quantity)),
-                        cost_currency=trade.currency,
-                        proceeds_currency=trade.currency,
                         note="unmatched sell",
                     )
                 )
@@ -914,7 +891,6 @@ def calculate_fifo(
             cost_pln = lot.cost_pln * lot_ratio
             cost_original = lot.cost_original * lot_ratio
             proceeds_pln = proceeds_total_pln * sell_ratio
-            proceeds_original = proceeds_total_original * sell_ratio
             realized.append(
                 RealizedLot(
                     broker=trade.broker,
@@ -928,9 +904,6 @@ def calculate_fifo(
                     proceeds_pln=proceeds_pln,
                     gain_pln=proceeds_pln - cost_pln,
                     cost_original=cost_original,
-                    proceeds_original=proceeds_original,
-                    cost_currency=lot.currency,
-                    proceeds_currency=trade.currency,
                     note="FIFO",
                 )
             )
@@ -972,13 +945,6 @@ def load_report_data(root: Path) -> ReportData:
                 rate_uses.append(event.rate_use)
         except KeyError as exc:
             warnings.append(f"Skipped cash event {event.source} {event.event_date} {event.description}: {exc}")
-
-    for trade in trades:
-        try:
-            pln, _ = rates.convert(abs(trade.net_amount), trade.currency, trade.trade_date)
-            trade.net_amount_pln = pln if trade.net_amount >= 0 else -pln
-        except KeyError:
-            pass
 
     ibkr_realized, open_lots, trade_rate_uses = calculate_fifo(trades, rates, warnings, basis_fallbacks)
     tasty_realized, tasty_rate_uses = parse_tastytrade(tasty_dir, rates, warnings)
@@ -1024,7 +990,26 @@ def fmt_dec(value: Decimal) -> str:
 
 
 def fmt_amount(value: Decimal) -> str:
-    return f"{q2(value):,.2f}".replace(",", " ").replace(".", ",")
+    return fmt_money(value, suffix="")
+
+
+def fmt_original(value: Decimal, currency: str) -> str:
+    return f"{fmt_amount(value)} {currency}"
+
+
+def open_lot_sort_key(lot: OpenLot) -> tuple:
+    return (lot.broker, lot.symbol, lot.open_date, lot.quantity)
+
+
+def open_lots_table(lots: Iterable[OpenLot]) -> str:
+    return table(
+        ["Broker", "Symbol", "Ilość", "Stan na", "Koszt wg brokera w PLN", "Koszt oryginalny"],
+        [
+            [badge(lot.broker), badge(lot.symbol, "symbol"), fmt_dec(lot.quantity), lot.open_date, fmt_money(lot.cost_pln), fmt_original(lot.cost_original, lot.currency)]
+            for lot in sorted(lots, key=open_lot_sort_key)
+        ],
+        money_columns={4, 5},
+    )
 
 
 def side_label(side: str) -> str:
@@ -1055,13 +1040,12 @@ def allocation_exchange_label(allocation: CountryAllocation | None) -> str:
     return allocation.listing_exchange
 
 
-def table(headers: list[str], rows: list[list[object]], table_id: str = "", money_columns: set[int] | None = None) -> str:
+def table(headers: list[str], rows: list[list[object]], money_columns: set[int] | None = None) -> str:
     money_columns = money_columns or set()
     body = []
-    ident = f' id="{h(table_id)}"' if table_id else ""
     if not rows:
         return '<div class="empty-state">Brak danych w tej sekcji.</div>'
-    body.append(f'<table{ident} class="data-table"><thead><tr>')
+    body.append('<table class="data-table"><thead><tr>')
     for index, header in enumerate(headers):
         klass = ' class="num"' if index in money_columns else ""
         body.append(f'<th{klass} data-sort-col="{index}" tabindex="0">{h(header)}</th>')
@@ -1083,9 +1067,7 @@ class SafeHtml(str):
     pass
 
 
-def yearly_summary(data: ReportData, year: int) -> dict[str, Decimal]:
-    realized = [item for item in data.realized if item.year == year]
-    events = [event for event in data.cash_events if event.event_date.year == year]
+def yearly_summary(realized: list[RealizedLot], events: list[CashEvent]) -> dict[str, Decimal]:
     proceeds = sum((item.proceeds_pln for item in realized), Decimal("0"))
     costs = sum((item.cost_pln for item in realized), Decimal("0"))
     gain = proceeds - costs
@@ -1127,15 +1109,14 @@ def render_report(data: ReportData) -> str:
     year_nav = []
     visible_years = [y for y in data.years if y >= FIRST_VISIBLE_YEAR]
     for year in data.years:
-        summary = yearly_summary(data, year)
-        total_due = summary["capital_tax"] + summary["dividend_tax_due"] + summary["interest_tax_due"]
-        if year in visible_years:
-            year_nav.append(f"<button data-year='year-{year}'>{year}</button>")
         realized = [item for item in data.realized if item.year == year]
         trades = [trade for trade in data.trades if trade.trade_date.year == year]
         events = [event for event in data.cash_events if event.event_date.year == year]
+        summary = yearly_summary(realized, events)
+        total_due = summary["capital_tax"] + summary["dividend_tax_due"] + summary["interest_tax_due"]
+        if year in visible_years:
+            year_nav.append(f"<button data-year='year-{year}'>{year}</button>")
         open_lots = data.year_end_open_lots.get(year) or [lot for lot in data.open_lots if lot.open_date.year <= year]
-        open_lots = sorted(open_lots, key=lambda item: (item.broker, item.symbol, item.open_date, item.quantity))
         pitzg_totals = [item for item in data.pitzg_totals if item.year == year]
         rates = sorted(
             {use for use in data.rate_uses if use.requested_date.year == year},
@@ -1170,8 +1151,8 @@ def render_report(data: ReportData) -> str:
                         [
                             badge(item.broker),
                             badge(item.symbol, "symbol"),
-                            allocation_exchange_label(find_allocation(data.country_allocations, item.broker, item.symbol, "capital_gain")),
-                            allocation_country_label(find_allocation(data.country_allocations, item.broker, item.symbol, "capital_gain")),
+                            allocation_exchange_label(allocation := find_allocation(data.country_allocations, item.broker, item.symbol, "capital_gain")),
+                            allocation_country_label(allocation),
                             fmt_dec(item.quantity),
                             item.open_date,
                             item.close_date,
@@ -1196,11 +1177,11 @@ def render_report(data: ReportData) -> str:
                             item.trade_date,
                             badge(side_label(item.side), "buy" if item.side == "buy" else "sell"),
                             badge(item.symbol, "symbol"),
-                            allocation_exchange_label(find_allocation(data.country_allocations, item.broker, item.symbol, "capital_gain")),
-                            allocation_country_label(find_allocation(data.country_allocations, item.broker, item.symbol, "capital_gain")),
+                            allocation_exchange_label(allocation := find_allocation(data.country_allocations, item.broker, item.symbol, "capital_gain")),
+                            allocation_country_label(allocation),
                             fmt_dec(item.quantity),
-                            f"{fmt_amount(item.price)} {item.currency}",
-                            f"{fmt_amount(item.net_amount)} {item.currency}",
+                            fmt_original(item.price, item.currency),
+                            fmt_original(item.net_amount, item.currency),
                             fmt_money(item.net_amount_pln),
                             Path(item.source).name,
                         ]
@@ -1219,7 +1200,7 @@ def render_report(data: ReportData) -> str:
                             event.event_date,
                             badge(event.symbol, "symbol"),
                             allocation_country_label(find_allocation(data.country_allocations, event.broker, event.symbol, "dividend")),
-                            f"{fmt_amount(event.amount)} {event.currency}",
+                            fmt_original(event.amount, event.currency),
                             fmt_money(event.base_pln),
                             event.description,
                         ]
@@ -1238,7 +1219,7 @@ def render_report(data: ReportData) -> str:
                         [
                             event.event_date,
                             allocation_country_label(find_allocation(data.country_allocations, event.broker, event.symbol, cash_income_type(event))),
-                            f"{fmt_amount(event.amount)} {event.currency}",
+                            fmt_original(event.amount, event.currency),
                             fmt_money(event.base_pln),
                             event.description,
                         ]
@@ -1253,7 +1234,7 @@ def render_report(data: ReportData) -> str:
                 "Podatek pobrany za granicą",
                 table(
                     ["Data", "Kategoria", "Symbol", "Kwota", "Kwota w PLN", "Opis"],
-                    [[event.event_date, badge(bucket_label(withholding_bucket(event))), badge(event.symbol, "symbol"), f"{fmt_amount(event.amount)} {event.currency}", fmt_money(event.base_pln), event.description] for event in events if event.kind == "withholding"],
+                    [[event.event_date, badge(bucket_label(withholding_bucket(event))), badge(event.symbol, "symbol"), fmt_original(event.amount, event.currency), fmt_money(event.base_pln), event.description] for event in events if event.kind == "withholding"],
                     money_columns={3, 4},
                 ),
             ),
@@ -1295,20 +1276,12 @@ def render_report(data: ReportData) -> str:
             (
                 "open-start",
                 "Otwarte pozycje na początek roku",
-                table(
-                    ["Broker", "Symbol", "Ilość", "Stan na", "Koszt wg brokera w PLN", "Koszt oryginalny"],
-                    [[badge(lot.broker), badge(lot.symbol, "symbol"), fmt_dec(lot.quantity), lot.open_date, fmt_money(lot.cost_pln), f"{fmt_amount(lot.cost_original)} {lot.currency}"] for lot in sorted(data.year_end_open_lots.get(year - 1, []), key=lambda item: (item.broker, item.symbol, item.open_date, item.quantity))],
-                    money_columns={4, 5},
-                ),
+                open_lots_table(data.year_end_open_lots.get(year - 1, [])),
             ),
             (
                 "open",
                 "Otwarte pozycje na koniec roku",
-                table(
-                    ["Broker", "Symbol", "Ilość", "Stan na", "Koszt wg brokera w PLN", "Koszt oryginalny"],
-                    [[badge(lot.broker), badge(lot.symbol, "symbol"), fmt_dec(lot.quantity), lot.open_date, fmt_money(lot.cost_pln), f"{fmt_amount(lot.cost_original)} {lot.currency}"] for lot in open_lots],
-                    money_columns={4, 5},
-                ),
+                open_lots_table(open_lots),
             ),
         ]
         nav = "".join(f"<button data-tab='{year}-{key}'>{label}</button>" for key, label, _ in tabs)

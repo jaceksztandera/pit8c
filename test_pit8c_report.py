@@ -173,9 +173,6 @@ class Pit8cReportTests(unittest.TestCase):
                     proceeds_pln=Decimal("100"),
                     gain_pln=Decimal("10"),
                     cost_original=Decimal("90"),
-                    proceeds_original=Decimal("100"),
-                    cost_currency="USD",
-                    proceeds_currency="USD",
                 )
             ],
             [],
@@ -190,7 +187,7 @@ class Pit8cReportTests(unittest.TestCase):
         warnings: list[str] = []
         allocations = {
             ("IBKR", "OTHER", "capital_gain"): CountryAllocation(
-                "capital_gain", "IBKR", "OTHER", "capital_gain", "NASDAQ", "US", "United States", "high", False
+                "IBKR", "OTHER", "capital_gain", "NASDAQ", "US", "United States", False
             )
         }
         realized = [
@@ -206,9 +203,6 @@ class Pit8cReportTests(unittest.TestCase):
                 proceeds_pln=Decimal("100"),
                 gain_pln=Decimal("10"),
                 cost_original=Decimal("90"),
-                proceeds_original=Decimal("100"),
-                cost_currency="USD",
-                proceeds_currency="USD",
             )
         ]
         events = [
@@ -223,7 +217,7 @@ class Pit8cReportTests(unittest.TestCase):
     def test_pitzg_foreign_tax_uses_net_withholding_after_reversals(self) -> None:
         warnings: list[str] = []
         allocations = {
-            ("IBKR", "ABC", "dividend_withholding"): CountryAllocation("tax", "IBKR", "ABC", "dividend_withholding", "NYSE", "US", "United States", "high", False)
+            ("IBKR", "ABC", "dividend_withholding"): CountryAllocation("IBKR", "ABC", "dividend_withholding", "NYSE", "US", "United States", False)
         }
         events = [
             CashEvent("IBKR", "fixture", "w1", date(2025, 1, 3), "withholding", "ABC", "USD", Decimal("-10"), "ABC dividend - US Tax", Decimal("-40")),
